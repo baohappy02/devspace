@@ -236,16 +236,28 @@ async function renderPayloadIfNeeded(): Promise<void> {
       return;
     }
 
-    renderStatus(target, "Loading details...");
+    setPayloadLoading(target, true);
 
-    const { mountHeavyPayload } = await import("./heavy-payload.js");
-    if (target !== currentPayloadContainer || !expanded || !card) return;
+    try {
+      const { mountHeavyPayload } = await import("./heavy-payload.js");
+      if (target !== currentPayloadContainer || !expanded || !card) return;
 
-    currentPayload = mountHeavyPayload(target, {
-      card,
-      hostContext,
-      errorMessage,
-    });
+      setPayloadLoading(target, false);
+      currentPayload = mountHeavyPayload(target, {
+        card,
+        hostContext,
+        errorMessage,
+      });
+    } catch (loadError) {
+      if (target !== currentPayloadContainer || !expanded) return;
+
+      setPayloadLoading(target, false);
+      renderStatus(
+        target,
+        loadError instanceof Error ? loadError.message : "Unable to load details.",
+        "error",
+      );
+    }
     return;
   }
 
@@ -357,7 +369,11 @@ function renderSummaryBadge(card: ToolResultCard): HTMLElement {
   }
 
   if (isShellTool(card.tool)) {
-    return element("span", { className: "badge", text: `ran · ${String(summary.lines ?? 0)} lines` });
+    const state = summary.running === true ? "running" : "ran";
+    return element("span", {
+      className: "badge",
+      text: `${state} · ${String(summary.lines ?? 0)} lines`,
+    });
   }
 
   if (isSearchTool(card.tool)) {
@@ -427,6 +443,20 @@ function renderChevron(isExpanded: boolean, visible: boolean): HTMLElement {
   return chevron;
 }
 
+function setPayloadLoading(container: HTMLElement, loading: boolean): void {
+  const header = container.previousElementSibling;
+  const chevron = header?.querySelector<HTMLElement>(".chevron");
+  if (!chevron) return;
+
+  chevron.classList.toggle("loading", loading);
+  chevron.innerHTML = loading
+    ? iconSvg('<circle cx="12" cy="12" r="8" />')
+    : iconSvg('<path d="m6 9 6 6 6-6" />');
+
+  const button = header instanceof HTMLButtonElement ? header : null;
+  if (button) button.setAttribute("aria-busy", String(loading));
+}
+
 function workspacePayloadText(card: ToolResultCard): string {
   const agentsFiles = card.agentsFiles ?? [];
   const availableAgentsFiles = card.availableAgentsFiles ?? [];
@@ -475,6 +505,8 @@ function getToolDisplay(card: ToolResultCard): ToolDisplay {
     case "edit_file":
     case "edit":
       return { icon: editIcon(), title: "Edit File", label, tone: "edit" };
+    case "apply_patch":
+      return { icon: editIcon(), title: "Apply Patch", label, tone: "edit" };
     case "grep_files":
     case "grep":
       return { icon: searchIcon(), title: "Grep", label, tone: "search" };
@@ -487,14 +519,20 @@ function getToolDisplay(card: ToolResultCard): ToolDisplay {
     case "run_shell":
     case "bash":
       return { icon: terminalIcon(), title: "Bash", label, tone: "shell" };
+    case "exec_command":
+      return { icon: terminalIcon(), title: "Exec Command", label, tone: "shell" };
+    case "write_stdin":
+      return { icon: terminalIcon(), title: "Process Session", label, tone: "shell" };
     case "show_changes":
       return { icon: reviewIcon(), title: "Show Changes", label, tone: "review" };
+    default:
+      return { icon: checkCircleIcon(), title: String(card.tool || "Tool Result"), label, tone: "workspace" };
   }
 }
 
 function getToolLabel(card: ToolResultCard): string {
   if (isShellTool(card.tool)) {
-    return String(card.summary?.command ?? card.path ?? card.tool);
+    return String(card.summary?.command ?? card.summary?.sessionId ?? card.path ?? card.tool);
   }
   if (isReviewTool(card.tool)) {
     const count = Number(card.summary?.files ?? card.files?.length ?? 0);
