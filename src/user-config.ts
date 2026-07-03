@@ -15,6 +15,7 @@ export interface DevspaceUserConfig {
   allowedRoots?: string[];
   publicBaseUrl?: string | null;
   allowedHosts?: string[];
+  projectCatalogRoots?: string[];
   stateDir?: string;
   worktreeRoot?: string;
   agentDir?: string;

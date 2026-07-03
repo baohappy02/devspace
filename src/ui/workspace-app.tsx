@@ -525,6 +525,8 @@ function getToolDisplay(card: ToolResultCard): ToolDisplay {
       return { icon: terminalIcon(), title: "Process Session", label, tone: "shell" };
     case "show_changes":
       return { icon: reviewIcon(), title: "Show Changes", label, tone: "review" };
+    default:
+      return { icon: checkCircleIcon(), title: String(card.tool || "Tool Result"), label, tone: "workspace" };
   }
 }
 

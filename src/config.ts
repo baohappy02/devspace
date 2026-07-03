@@ -17,6 +17,7 @@ export interface ServerConfig {
   oauth: OAuthConfig;
   allowedRoots: string[];
   allowedHosts: string[];
+  projectCatalogRoots: string[];
   publicBaseUrl: string;
   toolMode: ToolMode;
   toolNaming: ToolNamingMode;
@@ -54,6 +55,25 @@ function parseAllowedRoots(value: string | string[] | undefined): string[] {
 
   const roots = rawRoots.length > 0 ? rawRoots : [process.cwd()];
   return roots.map((root) => resolve(expandHomePath(root)));
+}
+
+function parseOptionalRootList(value: string | string[] | undefined): string[] {
+  if (Array.isArray(value)) {
+    return value
+      .map((entry) => entry.trim())
+      .filter(Boolean)
+      .map((root) => resolve(expandHomePath(root)));
+  }
+
+  if (typeof value !== "string") {
+    return [];
+  }
+
+  return value
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean)
+    .map((root) => resolve(expandHomePath(root)));
 }
 
 function parseAllowedHosts(value: string | string[] | undefined, derivedHosts: string[]): string[] {
@@ -226,6 +246,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     port,
     oauth: parseOAuthConfig(env, files.auth.ownerToken),
     allowedRoots: parseAllowedRoots(env.DEVSPACE_ALLOWED_ROOTS ?? files.config.allowedRoots),
+    projectCatalogRoots: parseOptionalRootList(
+      env.DEVSPACE_PROJECT_CATALOG_ROOTS ?? files.config.projectCatalogRoots,
+    ),
     allowedHosts: parseAllowedHosts(env.DEVSPACE_ALLOWED_HOSTS, derivedAllowedHosts),
     publicBaseUrl,
     toolMode: parseToolMode(env),

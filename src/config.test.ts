@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "./config.js";
 
@@ -27,6 +27,11 @@ assert.equal(loadConfig({ ...baseEnv, DEVSPACE_MINIMAL_TOOLS: "1" }).toolMode, "
 assert.equal(loadConfig(baseEnv).skillsEnabled, true);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "0" }).skillsEnabled, false);
 assert.equal(loadConfig({ ...baseEnv, DEVSPACE_SKILLS: "1" }).skillsEnabled, true);
+assert.deepEqual(loadConfig(baseEnv).projectCatalogRoots, []);
+assert.deepEqual(
+  loadConfig({ ...baseEnv, DEVSPACE_PROJECT_CATALOG_ROOTS: `${process.cwd()},~/devspace-missing` }).projectCatalogRoots,
+  [process.cwd(), join(homedir(), "devspace-missing")],
+);
 
 assert.throws(
   () => loadConfig({ ...baseEnv, DEVSPACE_WIDGETS: "invalid" }),
@@ -149,6 +154,7 @@ writeFileSync(
   JSON.stringify({
     port: 8787,
     allowedRoots: [process.cwd()],
+    projectCatalogRoots: [process.cwd()],
     publicBaseUrl: "https://devspace.example.com",
   }),
 );
@@ -163,6 +169,7 @@ const fileConfig = loadConfig({ DEVSPACE_CONFIG_DIR: configDir });
 assert.equal(fileConfig.port, 8787);
 assert.equal(fileConfig.oauth.ownerToken, "persisted-owner-token-long-enough");
 assert.equal(fileConfig.publicBaseUrl, "https://devspace.example.com");
+assert.deepEqual(fileConfig.projectCatalogRoots, [process.cwd()]);
 assert.deepEqual(fileConfig.allowedHosts, [
   "localhost",
   "127.0.0.1",

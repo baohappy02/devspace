@@ -9,6 +9,9 @@ for (const tool of ["apply_patch", "exec_command", "write_stdin"]) {
   assert.equal(isToolName(tool), true, `${tool} should be a recognized card tool`);
 }
 
+assert.equal(isToolName("task_checkpoint"), true, "custom tool cards should be accepted");
+assert.equal(isToolName(""), false, "empty tool names should be rejected");
+
 assert.equal(isEditTool("apply_patch"), true);
 assert.equal(isShellTool("exec_command"), true);
 assert.equal(isShellTool("write_stdin"), true);

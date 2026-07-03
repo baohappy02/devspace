@@ -1,6 +1,6 @@
 import type { App } from "@modelcontextprotocol/ext-apps";
 
-export type ToolName =
+export type KnownToolName =
   | "open_workspace"
   | "read_file"
   | "write_file"
@@ -20,6 +20,8 @@ export type ToolName =
   | "glob"
   | "ls"
   | "bash";
+
+export type ToolName = KnownToolName | (string & {});
 
 export type HostContext = NonNullable<ReturnType<App["getHostContext"]>>;
 
@@ -68,27 +70,7 @@ export interface ToolPayload {
 }
 
 export function isToolName(value: unknown): value is ToolName {
-  return (
-    value === "open_workspace" ||
-    value === "read_file" ||
-    value === "write_file" ||
-    value === "edit_file" ||
-    value === "grep_files" ||
-    value === "find_files" ||
-    value === "list_directory" ||
-    value === "run_shell" ||
-    value === "show_changes" ||
-    value === "apply_patch" ||
-    value === "exec_command" ||
-    value === "write_stdin" ||
-    value === "read" ||
-    value === "write" ||
-    value === "edit" ||
-    value === "grep" ||
-    value === "glob" ||
-    value === "ls" ||
-    value === "bash"
-  );
+  return typeof value === "string" && value.trim().length > 0;
 }
 
 export function isReadTool(tool: ToolName): boolean {

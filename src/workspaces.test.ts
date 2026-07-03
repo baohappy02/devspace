@@ -60,7 +60,7 @@ try {
   await git(gitRoot, ["init"]);
   await git(gitRoot, ["config", "user.email", "devspace@example.com"]);
   await git(gitRoot, ["config", "user.name", "DevSpace Test"]);
-  await git(gitRoot, ["add", "."]);
+  await git(gitRoot, ["add", "-f", "AGENTS.md", "README.md"]);
   await git(gitRoot, ["commit", "-m", "Initial commit"]);
   await writeFile(join(gitRoot, "dirty.txt"), "not copied\n");
 
@@ -79,8 +79,40 @@ try {
   assert.match(worktreeWorkspace.agentsFiles.map((file) => file.content).join("\n"), /global instructions/);
   assert.match(worktreeWorkspace.agentsFiles.map((file) => file.content).join("\n"), /git root instructions/);
 
+  const attachedCheckoutWorktree = await registry.openWorkspace({
+    path: worktreeWorkspace.workspace.root,
+    mode: "checkout",
+  });
+  assert.equal(attachedCheckoutWorktree.workspace.mode, "worktree");
+  assert.equal(attachedCheckoutWorktree.workspace.root, worktreeWorkspace.workspace.root);
+  assert.equal(attachedCheckoutWorktree.workspace.sourceRoot, gitRoot);
+  assert.equal(attachedCheckoutWorktree.workspace.worktree?.managed, true);
+
+  const attachedWorktreeMode = await registry.openWorkspace({
+    path: worktreeWorkspace.workspace.root,
+    mode: "worktree",
+    worktreeName: "Ignored Existing Name",
+  });
+  assert.equal(attachedWorktreeMode.workspace.mode, "worktree");
+  assert.equal(attachedWorktreeMode.workspace.root, worktreeWorkspace.workspace.root);
+  assert.equal(attachedWorktreeMode.workspace.sourceRoot, gitRoot);
+
   const worktreeReadmePath = registry.resolvePath(worktreeWorkspace.workspace, "README.md");
   assert.equal(worktreeReadmePath.startsWith(worktreeWorkspace.workspace.root), true);
+
+  const namedWorktree = await registry.openWorkspace({
+    path: gitRoot,
+    mode: "worktree",
+    worktreeName: "Feature Lane!!",
+  });
+  assert.equal(namedWorktree.workspace.root, join(config.worktreeRoot, "Feature-Lane"));
+
+  const collidingNamedWorktree = await registry.openWorkspace({
+    path: gitRoot,
+    mode: "worktree",
+    worktreeName: "Feature Lane!!",
+  });
+  assert.match(collidingNamedWorktree.workspace.root, /Feature-Lane-[a-f0-9]{8}$/);
 
   const stateDir = join(root, ".state");
   const firstStore = new SqliteWorkspaceStore(stateDir);

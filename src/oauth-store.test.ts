@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
@@ -22,11 +22,189 @@ const redirectUri = "https://chatgpt.com/connector_platform_oauth_redirect";
 try {
   await testDatabaseConfiguration(join(root, "database-configuration"));
   testPersistenceAndTokenHashing(join(root, "persistence"));
+  await testLegacyJsonImport(join(root, "legacy-import"));
+  await testLegacyJsonImportSkippedWhenSqliteHasState(join(root, "legacy-import-nonempty"));
+  await testProviderImportsLegacyJsonOnStartup(join(root, "provider-legacy-import"));
   testExpiredTokenCleanup(join(root, "expiration"));
   testTransactionalTokenRotation(join(root, "rotation"));
   await testProviderRestartRotationAndRevocation(join(root, "provider"));
 } finally {
   await rm(root, { recursive: true, force: true });
+}
+
+async function writeLegacyOAuthFiles(stateDir: string, clientId: string): Promise<void> {
+  await mkdir(stateDir, { recursive: true });
+  const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  await writeFile(
+    join(stateDir, "oauth-clients.json"),
+    JSON.stringify(
+      {
+        clients: [
+          {
+            client_id: clientId,
+            client_id_issued_at: 123,
+            redirect_uris: [redirectUri],
+            client_name: "Legacy ChatGPT",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(
+    join(stateDir, "oauth-tokens.json"),
+    JSON.stringify(
+      {
+        accessTokens: [
+          {
+            hash: "legacy-access-hash",
+            clientId,
+            scopes: ["devspace"],
+            expiresAt,
+            resource: mcpUrl.href,
+          },
+          {
+            hash: "legacy-expired-access-hash",
+            clientId,
+            scopes: ["devspace"],
+            expiresAt: Math.floor(Date.now() / 1000) - 1,
+            resource: mcpUrl.href,
+          },
+          {
+            hash: "legacy-wrong-scope-access-hash",
+            clientId,
+            scopes: ["admin"],
+            expiresAt,
+            resource: mcpUrl.href,
+          },
+        ],
+        refreshTokens: [
+          {
+            hash: "legacy-refresh-hash",
+            clientId,
+            scopes: ["devspace"],
+            expiresAt,
+            resource: mcpUrl.href,
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+}
+
+async function testLegacyJsonImport(stateDir: string): Promise<void> {
+  await writeLegacyOAuthFiles(stateDir, "legacy-client");
+  const store = new SqliteOAuthStore(stateDir);
+  try {
+    store.importLegacyJsonStores({
+      clientsFile: join(stateDir, "oauth-clients.json"),
+      tokensFile: join(stateDir, "oauth-tokens.json"),
+      allowedRedirectHosts: oauthConfig.allowedRedirectHosts,
+      supportedScopes: oauthConfig.scopes,
+    });
+
+    const client = store.getClient("legacy-client");
+    assert.equal(client?.client_id, "legacy-client");
+    assert.equal(client?.client_id_issued_at, 123);
+    assert.equal(store.getAccessToken("legacy-access-hash")?.resource, mcpUrl.href);
+    assert.equal(store.getRefreshToken("legacy-refresh-hash")?.clientId, "legacy-client");
+    assert.equal(store.getAccessToken("legacy-expired-access-hash"), undefined);
+    assert.equal(store.getAccessToken("legacy-wrong-scope-access-hash"), undefined);
+  } finally {
+    store.close();
+  }
+}
+
+async function testLegacyJsonImportSkippedWhenSqliteHasState(stateDir: string): Promise<void> {
+  await writeLegacyOAuthFiles(stateDir, "legacy-client");
+  const store = new SqliteOAuthStore(stateDir);
+  try {
+    const existingClient = new SqliteOAuthClientsStore(store, oauthConfig.allowedRedirectHosts).registerClient({
+      redirect_uris: [redirectUri],
+      client_name: "Existing ChatGPT",
+    });
+
+    store.importLegacyJsonStores({
+      clientsFile: join(stateDir, "oauth-clients.json"),
+      tokensFile: join(stateDir, "oauth-tokens.json"),
+      allowedRedirectHosts: oauthConfig.allowedRedirectHosts,
+      supportedScopes: oauthConfig.scopes,
+    });
+
+    assert.ok(store.getClient(existingClient.client_id));
+    assert.equal(store.getClient("legacy-client"), undefined);
+    assert.equal(store.getAccessToken("legacy-access-hash"), undefined);
+    assert.equal(store.getRefreshToken("legacy-refresh-hash"), undefined);
+  } finally {
+    store.close();
+  }
+}
+
+async function testProviderImportsLegacyJsonOnStartup(stateDir: string): Promise<void> {
+  const accessToken = "legacy-access-token";
+  const refreshToken = "legacy-refresh-token";
+  await mkdir(stateDir, { recursive: true });
+  await writeFile(
+    join(stateDir, "oauth-clients.json"),
+    JSON.stringify(
+      {
+        clients: [
+          {
+            client_id: "legacy-provider-client",
+            client_id_issued_at: 456,
+            redirect_uris: [redirectUri],
+            client_name: "Legacy Provider ChatGPT",
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+  await writeFile(
+    join(stateDir, "oauth-tokens.json"),
+    JSON.stringify(
+      {
+        accessTokens: [
+          {
+            hash: hashToken(accessToken),
+            clientId: "legacy-provider-client",
+            scopes: ["devspace"],
+            expiresAt: Math.floor(Date.now() / 1000) + 3600,
+            resource: mcpUrl.href,
+          },
+        ],
+        refreshTokens: [
+          {
+            hash: hashToken(refreshToken),
+            clientId: "legacy-provider-client",
+            scopes: ["devspace"],
+            expiresAt: Math.floor(Date.now() / 1000) + 2592000,
+            resource: mcpUrl.href,
+          },
+        ],
+      },
+      null,
+      2,
+    ),
+  );
+
+  const provider = new SingleUserOAuthProvider(oauthConfig, mcpUrl, stateDir);
+  try {
+    const client = await provider.clientsStore.getClient?.("legacy-provider-client");
+    assert.ok(client);
+    const verified = await provider.verifyAccessToken(accessToken);
+    assert.equal(verified.clientId, "legacy-provider-client");
+
+    const refreshed = await provider.exchangeRefreshToken(client, refreshToken, ["devspace"], mcpUrl);
+    assert.ok(refreshed.access_token);
+    assert.ok(refreshed.refresh_token);
+  } finally {
+    provider.close();
+  }
 }
 
 async function testDatabaseConfiguration(stateDir: string): Promise<void> {

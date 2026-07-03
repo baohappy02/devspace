@@ -1,11 +1,24 @@
 import { randomUUID } from "node:crypto";
 import type { WorkspaceMode, WorkspaceStore } from "./workspace-store.js";
-import { mkdir, opendir, stat } from "node:fs/promises";
-import { dirname, join, relative, resolve, sep } from "node:path";
+import { readFileSync, realpathSync } from "node:fs";
+import { mkdir, opendir, readdir, realpath, stat } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
-import { createManagedWorktree } from "./git-worktrees.js";
-import { assertAllowedPath, isPathInsideRoot, resolveAllowedPath } from "./roots.js";
+import { createManagedWorktree, openManagedWorktree } from "./git-worktrees.js";
+import { taskWorktreeRoots } from "./git-workflow-tools.js";
+import { AccessDeniedError, assertAllowedPath, isPathInsideRoot, resolveAllowedPath } from "./roots.js";
+import {
+  findNestedProjectAliasMatches,
+  isProjectAlias,
+  isT3CodeWorktreeAlias,
+  isT3WorktreesRoot,
+  isTaskOrExternalWorktreePath,
+  listT3SourceRoots,
+  pathExists,
+  preferredSourceCheckoutMatch,
+  projectAliasFromPathLike,
+} from "./project-catalog.js";
 import {
   loadWorkspaceSkills,
   markSkillActivated,
@@ -59,6 +72,7 @@ export interface OpenWorkspaceInput {
   path: string;
   mode?: WorkspaceMode;
   baseRef?: string;
+  worktreeName?: string;
 }
 
 export class WorkspaceRegistry {
@@ -74,7 +88,7 @@ export class WorkspaceRegistry {
     const mode = options.mode ?? "checkout";
 
     if (mode === "worktree") {
-      return this.openWorktreeWorkspace(options.path, options.baseRef);
+      return this.openWorktreeWorkspace(options.path, options.baseRef, options.worktreeName);
     }
 
     return this.openCheckoutWorkspace(options.path);
@@ -161,7 +175,12 @@ export class WorkspaceRegistry {
   }
 
   private async openCheckoutWorkspace(path: string): Promise<WorkspaceContext> {
-    const root = assertAllowedPath(path, this.config.allowedRoots);
+    const existingTaskWorktree = await this.openExistingTaskWorktreeWorkspace(path);
+    if (existingTaskWorktree) {
+      return existingTaskWorktree;
+    }
+
+    const root = await this.resolveWorkspaceRootInput(path);
     await mkdir(root, { recursive: true });
 
     const rootStats = await stat(root);
@@ -172,10 +191,21 @@ export class WorkspaceRegistry {
     return this.createWorkspaceContext({ root, mode: "checkout" });
   }
 
-  private async openWorktreeWorkspace(path: string, baseRef: string | undefined): Promise<WorkspaceContext> {
+  private async openWorktreeWorkspace(
+    path: string,
+    baseRef: string | undefined,
+    worktreeName: string | undefined,
+  ): Promise<WorkspaceContext> {
+    const existingTaskWorktree = await this.openExistingTaskWorktreeWorkspace(path);
+    if (existingTaskWorktree) {
+      return existingTaskWorktree;
+    }
+
+    const sourcePath = await this.resolveWorkspaceRootInput(path);
     const worktree = await createManagedWorktree({
-      sourcePath: path,
+      sourcePath,
       baseRef,
+      worktreeName,
       config: this.config,
     });
 
@@ -185,6 +215,185 @@ export class WorkspaceRegistry {
       sourceRoot: worktree.sourceRoot,
       worktree,
     });
+  }
+
+  private async openExistingTaskWorktreeWorkspace(path: string): Promise<WorkspaceContext | undefined> {
+    const root = this.resolveTaskWorktreeRootInput(path);
+    if (!root) return undefined;
+
+    const worktree = await openManagedWorktree({
+      path: root,
+      config: this.config,
+    });
+
+    return this.createWorkspaceContext({
+      root: worktree.path,
+      mode: "worktree",
+      sourceRoot: worktree.sourceRoot,
+      worktree,
+    });
+  }
+
+  private resolveTaskWorktreeRootInput(path: string): string | undefined {
+    try {
+      return assertAllowedPath(path.trim(), taskWorktreeRoots(this.config));
+    } catch (error) {
+      if (error instanceof AccessDeniedError) return undefined;
+      throw error;
+    }
+  }
+
+  private async resolveWorkspaceRootInput(path: string): Promise<string> {
+    const trimmedPath = path.trim();
+    if (isProjectAlias(trimmedPath)) {
+      return this.resolveProjectAlias(trimmedPath);
+    }
+
+    try {
+      return assertAllowedPath(trimmedPath, this.config.allowedRoots);
+    } catch (error) {
+      if (!(error instanceof AccessDeniedError)) throw error;
+
+      const t3SourceRoot = await this.resolveT3SourceRootInput(trimmedPath);
+      if (t3SourceRoot) return t3SourceRoot;
+
+      if (await pathExists(trimmedPath)) throw error;
+
+      const pathAlias = projectAliasFromPathLike(trimmedPath);
+      if (!pathAlias) throw error;
+      return this.resolveProjectAlias(pathAlias, trimmedPath);
+    }
+  }
+
+  private async resolveProjectAlias(alias: string, sourcePath?: string): Promise<string> {
+    const matches: string[] = [];
+
+    for (const allowedRoot of this.config.allowedRoots) {
+      const candidate = resolve(allowedRoot, alias);
+      try {
+        const candidateStats = await stat(candidate);
+        if (candidateStats.isDirectory()) {
+          matches.push(assertAllowedPath(candidate, this.config.allowedRoots));
+        }
+      } catch {
+        // Missing aliases are expected while checking each allowed root.
+      }
+    }
+
+    for (const match of await this.resolveNestedSourceProjectAlias(alias)) {
+      matches.push(match);
+    }
+
+    const t3SourceMatches = await this.resolveT3ProjectSourceAlias(alias);
+    for (const match of t3SourceMatches) {
+      matches.push(match);
+    }
+
+    if (isT3CodeWorktreeAlias(alias)) {
+      for (const match of await this.resolveNestedT3CodeAlias(alias)) {
+        matches.push(match);
+      }
+    }
+
+    const uniqueMatches = Array.from(new Set(matches)).sort();
+    const preferredSource = await preferredSourceCheckoutMatch(uniqueMatches, t3SourceMatches);
+    if (preferredSource) return preferredSource;
+    if (uniqueMatches.length === 1) return uniqueMatches[0]!;
+
+    const sourceContext = sourcePath && sourcePath !== alias ? ` from path ${sourcePath}` : "";
+    if (uniqueMatches.length > 1) {
+      throw new Error(`Project alias is ambiguous: ${alias}${sourceContext}. Use one of: ${uniqueMatches.join(", ")}`);
+    }
+
+    throw new Error(
+      `Unknown project alias: ${alias}${sourceContext}. Use a project directory name under one of the allowed roots, a path whose final segment is that project name, an absolute path inside an allowed root, or an explicitly attached trusted task worktree path under worktreeRoot or a trusted Codex task-worktree root. T3 and other external worktree aliases are not valid task workspaces. Allowed roots: ${this.config.allowedRoots.join(", ")}; worktreeRoot: ${this.config.worktreeRoot}`,
+    );
+  }
+
+  private async resolveNestedSourceProjectAlias(alias: string): Promise<string[]> {
+    const matches: string[] = [];
+    const catalogRoots = this.config.projectCatalogRoots.length > 0
+      ? this.config.projectCatalogRoots
+      : this.config.allowedRoots;
+
+    for (const root of catalogRoots) {
+      let catalogRoot;
+      try {
+        catalogRoot = assertAllowedPath(root, this.config.allowedRoots);
+      } catch {
+        continue;
+      }
+      if (isTaskOrExternalWorktreePath(catalogRoot)) continue;
+
+      for (const match of await findNestedProjectAliasMatches(catalogRoot, alias)) {
+        matches.push(assertAllowedPath(match, this.config.allowedRoots));
+      }
+    }
+
+    return matches;
+  }
+
+  private async resolveT3ProjectSourceAlias(alias: string): Promise<string[]> {
+    const matches: string[] = [];
+    for (const allowedRoot of this.config.allowedRoots) {
+      const t3Root = resolve(allowedRoot);
+      if (!isT3WorktreesRoot(t3Root)) continue;
+      for (const sourceRoot of await listT3SourceRoots(t3Root, { projectAlias: alias })) {
+        matches.push(sourceRoot);
+      }
+    }
+    return matches;
+  }
+
+  private async resolveT3SourceRootInput(path: string): Promise<string | undefined> {
+    let requestedRealPath;
+    try {
+      requestedRealPath = await realpath(resolve(path));
+    } catch {
+      return undefined;
+    }
+
+    for (const allowedRoot of this.config.allowedRoots) {
+      const t3Root = resolve(allowedRoot);
+      if (!isT3WorktreesRoot(t3Root)) continue;
+      for (const sourceRoot of await listT3SourceRoots(t3Root)) {
+        const sourceRealPath = await realpath(sourceRoot).catch(() => undefined);
+        if (sourceRealPath && sourceRealPath === requestedRealPath) return sourceRoot;
+      }
+    }
+
+    return undefined;
+  }
+
+  private async resolveNestedT3CodeAlias(alias: string): Promise<string[]> {
+    const matches: string[] = [];
+
+    for (const allowedRoot of this.config.allowedRoots) {
+      const t3Root = resolve(allowedRoot);
+      if (!isT3WorktreesRoot(t3Root)) continue;
+
+      let parentEntries;
+      try {
+        parentEntries = await readdir(t3Root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      for (const parentEntry of parentEntries) {
+        if (!parentEntry.isDirectory() || parentEntry.name.startsWith(".")) continue;
+        const candidate = resolve(t3Root, parentEntry.name, alias);
+        try {
+          const candidateStats = await stat(candidate);
+          if (candidateStats.isDirectory()) {
+            matches.push(assertAllowedPath(candidate, this.config.allowedRoots));
+          }
+        } catch {
+          // Missing T3Code aliases are expected while checking each project bucket.
+        }
+      }
+    }
+
+    return matches;
   }
 
   private async createWorkspaceContext(input: {
@@ -233,7 +442,7 @@ export class WorkspaceRegistry {
         throw new Error(`Stored worktree workspace is missing sourceRoot: ${root}`);
       }
       assertAllowedPath(sourceRoot, this.config.allowedRoots);
-      return assertAllowedPath(root, [this.config.worktreeRoot]);
+      return assertAllowedPath(root, taskWorktreeRoots(this.config));
     }
 
     return assertAllowedPath(root, this.config.allowedRoots);
@@ -242,7 +451,7 @@ export class WorkspaceRegistry {
   private loadInitialAgentsFiles(root: string): LoadedAgentsFile[] {
     const agentDir = resolve(this.config.agentDir);
 
-    return loadProjectContextFiles({ cwd: root, agentDir })
+    const files = loadProjectContextFiles({ cwd: root, agentDir })
       .filter((file) => {
         const path = resolve(file.path);
         if (isPathInsideRoot(path, agentDir)) return true;
@@ -252,6 +461,29 @@ export class WorkspaceRegistry {
         path: resolve(file.path),
         content: file.content,
       }));
+    const loadedPaths = new Set(files.map((file) => canonicalPath(file.path)));
+    const loadedRootContextNames = new Set(
+      files
+        .filter((file) => canonicalPath(dirname(file.path)) === canonicalPath(root))
+        .map((file) => basename(file.path).toLowerCase()),
+    );
+
+    for (const name of CONTEXT_FILE_NAMES) {
+      const path = resolve(root, name);
+      const canonical = canonicalPath(path);
+      const lowerName = name.toLowerCase();
+      if (loadedPaths.has(canonical) || loadedRootContextNames.has(lowerName)) continue;
+      try {
+        const content = readFileSync(path, "utf8");
+        files.push({ path, content });
+        loadedPaths.add(canonical);
+        loadedRootContextNames.add(lowerName);
+      } catch {
+        // Missing or unreadable context files remain discoverable through read.
+      }
+    }
+
+    return files;
   }
 
   private async findAvailableAgentsFiles(
@@ -270,6 +502,14 @@ export class WorkspaceRegistry {
     });
 
     return discovered.sort((a, b) => a.path.localeCompare(b.path));
+  }
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
   }
 }
 

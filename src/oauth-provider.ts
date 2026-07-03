@@ -1,4 +1,5 @@
 import { timingSafeEqual, randomBytes, randomUUID, createHash } from "node:crypto";
+import { join } from "node:path";
 import type { Response } from "express";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import type { OAuthServerProvider, AuthorizationParams } from "@modelcontextprotocol/sdk/server/auth/provider.js";
@@ -124,6 +125,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   ) {
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
     this.oauthStore = new SqliteOAuthStore(stateDir);
+    this.oauthStore.importLegacyJsonStores({
+      clientsFile: join(stateDir, "oauth-clients.json"),
+      tokensFile: join(stateDir, "oauth-tokens.json"),
+      allowedRedirectHosts: config.allowedRedirectHosts,
+      supportedScopes: config.scopes,
+    });
     this.clientsStore = new SqliteOAuthClientsStore(this.oauthStore, config.allowedRedirectHosts);
   }
 
